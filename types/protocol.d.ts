@@ -16,6 +16,12 @@ export interface SignalingSocket extends WebSocket {
   bytes: { take(n: number, at?: number): boolean };
   ip: string;
   clientIp: string;
+  /** Connection reports received on this socket (ADR 0023; capped by iceReport.js). */
+  iceReports?: number;
+  /** Display name the app sent with create-room/join, cleaned (log.js cleanPeerName). Logs only. */
+  displayName?: string;
+  /** This join's relay public key (ADR 0024 §3), handed to the room; gone with the connection. */
+  relayKey?: string;
 }
 
 export interface SignalingMessageBase {
@@ -29,6 +35,10 @@ export interface CreateRoomMessage extends SignalingMessageBase {
   roomId?: string | number;
   hostToken?: string;
   seatToken?: string;
+  /** ADR 0024 §3. */
+  relayKey?: string;
+  /** Optional display name, for the server log only. */
+  name?: string;
 }
 
 export interface JoinMessage extends SignalingMessageBase {
@@ -39,6 +49,10 @@ export interface JoinMessage extends SignalingMessageBase {
   rejoin?: boolean;
   seatToken?: string;
   hostToken?: string;
+  /** ADR 0024 §3. */
+  relayKey?: string;
+  /** Optional display name, for the server log only. */
+  name?: string;
 }
 
 export interface OfferMessage extends SignalingMessageBase {
@@ -123,6 +137,8 @@ export interface RoomInfo {
   topology?: 'mesh' | 'hub';
   /** Configured capacity of the room (max users) */
   maxUsers?: number;
+  /** Display names of peers that left (newest last, at most 64), so the log can still name them */
+  goneNames?: Map<string, string>;
 }
 
 export interface TokensResult {

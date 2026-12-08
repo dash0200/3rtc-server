@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { attachSignaling, MAX_ROOM_USERS } from './signaling.js';
 import { startQuickPicks, serveQuickPicks } from './quickPicks.js';
 import { serveLinkPreview } from './linkPreview.js';
+import { startStun } from './stun.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Development only: serve the built app (npm run build in client-ts/) next to signaling
@@ -101,7 +102,17 @@ const server = http.createServer((req, res) => {
   }
 });
 
-attachSignaling(server);
+// STUN on UDP (ADR 0023 Step 1): STUN_PORT, default 3478; 0 turns it off. Apps are told the port
+// only once it listens, so a VM whose firewall or socket refuses it changes nothing for them.
+const STUN_PORT = process.env.STUN_PORT === undefined ? 3478 : Number(process.env.STUN_PORT);
+let stunListening = false;
+if (Number.isInteger(STUN_PORT) && STUN_PORT > 0 && STUN_PORT < 65536) {
+  startStun(STUN_PORT).then(({ families }) => {
+    stunListening = families.length > 0;
+  });
+}
+
+attachSignaling(server, { stunPort: () => (stunListening ? STUN_PORT : null) });
 startQuickPicks();
 
 process.on('uncaughtException', (err) => {

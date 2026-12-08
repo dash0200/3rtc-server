@@ -108,6 +108,15 @@ function readYouTubeApiKey() {
   }
 }
 
+// YouTube error reasons that fail every call made with this key (bad, expired or restricted key,
+// API turned off for the project, quota spent): a refresh stops at the first one instead of making
+// (and logging) all ~91 calls. `forbidden` is what an IP-restricted key gives a server whose
+// address isn't on its list (for example after the VM got IPv6, ADR 0023).
+const KEY_LEVEL_REASONS = new Set([
+  'forbidden', 'keyInvalid', 'keyExpired', 'accessNotConfigured', 'ipRefererBlocked',
+  'quotaExceeded', 'dailyLimitExceeded', 'API_KEY_INVALID', 'API_KEY_IP_ADDRESS_BLOCKED',
+]);
+
 async function youtubeApi(endpoint, params, key) {
   const url = new URL(`${YOUTUBE_API_BASE}/${endpoint}`);
   for (const [k, v] of Object.entries({ ...params, key })) url.searchParams.set(k, String(v));
@@ -115,7 +124,12 @@ async function youtubeApi(endpoint, params, key) {
   const body = /** @type {any} */ (await res.json().catch(() => ({})));
   if (!res.ok) {
     const reason = body?.error?.errors?.[0]?.reason || body?.error?.message || res.status;
-    throw new Error(`YouTube ${endpoint} failed: ${reason}`);
+    // Google's own sentence says why (e.g. which address a restricted key refused): keep it, one line
+    const detail = String(body?.error?.message || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    const err = /** @type {Error & { keyLevel?: boolean }} */ (
+      new Error(`YouTube ${endpoint} failed: ${reason}${detail && detail !== String(reason) ? ` (${detail})` : ''}`));
+    err.keyLevel = KEY_LEVEL_REASONS.has(String(reason));
+    throw err;
   }
   return body;
 }
@@ -234,7 +248,8 @@ async function fetchCategory(category, key, previousVideos, rotation) {
     .slice(0, QUICK_PICKS_POOL_SIZE).map(toPick);
 }
 
-async function refreshQuickPicks() {
+// Exported for tests
+export async function refreshQuickPicks() {
   const key = readYouTubeApiKey();
   if (!key) {
     log('INFO', 'Quick picks: no YouTube API key set, clients use their built-in list');
@@ -248,7 +263,12 @@ async function refreshQuickPicks() {
   let refreshed = 0;
   let quotaHit = false;
   const noteError = (/** @type {any} */ err) => {
-    if (/quota/i.test(err?.message || '')) quotaHit = true; // no point spending more calls today
+    if (quotaHit) return;
+    // The key itself was refused (or the quota is spent): every other call fails the same way
+    if (err?.keyLevel || /quota/i.test(err?.message || '')) {
+      quotaHit = true;
+      log('WARN', 'Quick picks: the YouTube API key was refused, skipping the rest of this refresh (check the key in Google Cloud Console: API enabled, and no IP restriction, or both this server\'s IPv4 and IPv6 allowed)');
+    }
   };
 
   // Trending: every country's chart for each category, and the worldwide mix of them

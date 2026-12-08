@@ -49,7 +49,7 @@ async function connected(peerId) {
 
 describe('signaling server', () => {
     before(async () => {
-        server = spawn(process.execPath, ['server.js'], { cwd: path.join(here, '..'), env: { ...process.env, PORT: String(PORT), YOUTUBE_API_KEY: '', SIGNAL_CIRCLES_FILE: circlesFile() }, stdio: 'ignore' });
+        server = spawn(process.execPath, ['server.js'], { cwd: path.join(here, '..'), env: { ...process.env, PORT: String(PORT), YOUTUBE_API_KEY: '', SIGNAL_CIRCLES_FILE: circlesFile(), STUN_PORT: '0' }, stdio: 'ignore' });
         for (let i = 0; i < 50; i++) {
             try {
                 const res = await fetch(`http://localhost:${PORT}/api/quick-picks`);

@@ -11,7 +11,8 @@ import {
     GLOBAL_REGION,
     normalizeRegion,
     serveQuickPicks,
-    invalidateQuickPicksCache
+    invalidateQuickPicksCache,
+    refreshQuickPicks
 } from '../quickPicks.js';
 
 const video = ({ title = 'A video', description = '', duration = 'PT4M10S', w = 480, h = 270, live = 'none', tags } = {}) => ({
@@ -120,3 +121,48 @@ describe('quick picks pre-serialization caching and headers (M-05, L-01)', () =>
     });
 });
 
+describe('a refused YouTube key (server logs, 2026-12-05: 91 "forbidden" lines every hour)', () => {
+    /** Runs one refresh against a fake YouTube that answers every call with `status` and `reason`. */
+    async function refreshAgainst(status, reason, message) {
+        const calls = [];
+        const realFetch = globalThis.fetch;
+        const realKey = process.env.YOUTUBE_API_KEY;
+        const realLog = console.log;
+        const lines = [];
+        process.env.YOUTUBE_API_KEY = 'test-key';
+        globalThis.fetch = async (url) => {
+            calls.push(String(url));
+            return new Response(JSON.stringify({ error: { code: status, message, errors: [{ reason, message }] } }), { status });
+        };
+        console.log = (line) => lines.push(String(line));
+        try {
+            const ok = await refreshQuickPicks();
+            return { ok, calls, lines };
+        } finally {
+            globalThis.fetch = realFetch;
+            console.log = realLog;
+            if (realKey === undefined) delete process.env.YOUTUBE_API_KEY;
+            else process.env.YOUTUBE_API_KEY = realKey;
+        }
+    }
+
+    for (const reason of ['forbidden', 'keyInvalid', 'accessNotConfigured', 'quotaExceeded']) {
+        it(`stops after the first call on "${reason}" and says why once`, async () => {
+            const why = 'The provided API key has an IP address restriction.';
+            const { ok, calls, lines } = await refreshAgainst(403, reason, why);
+            assert.equal(ok, false);
+            assert.equal(calls.length, 1);
+            const warns = lines.filter((l) => l.includes('[WARN]'));
+            assert.equal(warns.length, 2); // the failed call (with Google's sentence), then "skipping"
+            assert.ok(warns[0].includes(`failed: ${reason} (${why})`));
+            assert.ok(warns[1].includes('API key was refused'));
+            assert.ok(lines.every((l) => !l.includes('test-key')), 'the key never reaches the log');
+        });
+    }
+
+    it('keeps trying the other rows when one call fails for its own reason', async () => {
+        const { ok, calls } = await refreshAgainst(500, 'backendError', 'Backend Error');
+        assert.equal(ok, false);
+        assert.ok(calls.length > 1);
+    });
+});

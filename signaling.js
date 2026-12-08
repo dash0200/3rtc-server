@@ -8,10 +8,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { log } from './log.js';
+import { log, cleanPeerName, peerLabel } from './log.js';
 import { createSeats, loadSecret, newEpoch, isValidPeerId, hashCirclePin } from './seats.js';
 import { isAllowedOrigin } from './quickPicks.js';
 import { createRateLimiter } from './rateLimit.js';
+import { validateIceReport, createIceStats, MAX_REPORTS_PER_SOCKET } from './iceReport.js';
 
 // People per room. Everyone connects directly to everyone (mesh); 4 keeps voice light on each
 // person's upload, and local video files are passed along a relay tree instead of the owner
@@ -24,6 +25,15 @@ export const RATE_LIMIT = {
   failedJoinWindowMs: 30000, // 30-second sliding window
   maxMessagesPerSec: 60      // Max signaling messages per second per socket
 };
+
+/**
+ * An app's relay key (ADR 0024 §3): its ECDSA P-256 public key for this join, the 65-byte uncompressed
+ * point (first byte 0x04, so the first character is "B") in unpadded base64url: 87 characters, the last
+ * one carrying 4 bits and 2 zero bits (canonical, so one key has one spelling).
+ */
+const RELAY_KEY_RE = /^B[A-Za-z0-9_-]{85}[AEIMQUYcgkosw048]$/;
+/** @param {unknown} value @returns {string | undefined} */
+export const relayKeyOf = (value) => (typeof value === 'string' && RELAY_KEY_RE.test(value) ? value : undefined);
 
 const envNumber = (name, fallback) => {
   const n = Number(process.env[name]);
@@ -86,8 +96,20 @@ export function isOriginAllowed(origin) {
   return !origin || isAllowedOrigin(origin);
 }
 
-/** Accept signaling connections on `server` (an http.Server). Returns the WebSocketServer. */
-export function attachSignaling(server) {
+/**
+ * Accept signaling connections on `server` (an http.Server). Returns the WebSocketServer.
+ * `options.stunPort()`: the UDP port of this server's STUN responder (stun.js), or null when it
+ * isn't running; told to apps in room-created / room-resumed / joined (ADR 0023).
+ * @param {import('node:http').Server} server
+ * @param {{ stunPort?: () => number | null }} [options]
+ */
+export function attachSignaling(server, options = {}) {
+  const iceStats = createIceStats();
+  /** Optional fields for room-created / room-resumed / joined: what this server offers (ADR 0023). */
+  const netInfo = () => {
+    const stunPort = options.stunPort?.() ?? null;
+    return { iceReport: true, ...(stunPort ? { stunPort } : {}) };
+  };
   const wss = new WebSocketServer({
     server,
     maxPayload: MAX_SIGNAL_PAYLOAD_BYTES,
@@ -117,6 +139,13 @@ export function attachSignaling(server) {
   // is its host now, and whose room it is (see `handOver`)
   /** @type {Map<string, import('./types/protocol.d.ts').RoomInfo>} */
   const roomInfo = new Map();
+  /** Names of peers that left, per room, so later lines (a host gone) still name them. Bounded. */
+  const MAX_GONE_NAMES = 64;
+  /** A socket's peer for the log: id and display name. @param {any} ws */
+  const who = (ws) => peerLabel(ws?.peerId, ws?.displayName);
+  /** A peer of `roomId` known only by id: its name from its socket, or from when it left. */
+  const whoIn = (/** @type {string | null | undefined} */ id, /** @type {string} */ roomId) =>
+    peerLabel(id, (id && (rooms.get(roomId)?.get(id)?.displayName || roomInfo.get(roomId)?.goneNames?.get(id))) || undefined);
   const seats = createSeats(loadSecret({ dir: path.dirname(fileURLToPath(import.meta.url)) }));
   const rateLimiter = createRateLimiter();
 
@@ -310,7 +339,7 @@ export function attachSignaling(server) {
     const [nextId] = next;
     const oldHostId = info.hostPeerId;
     info.hostPeerId = nextId;
-    log('HOST', `Host ${oldHostId ?? '(none)'} gone from room "${roomId}": ${nextId} stands in until the owner is back`);
+    log('HOST', `Host ${whoIn(oldHostId, roomId)} gone from room "${roomId}": ${whoIn(nextId, roomId)} stands in until the owner is back`);
     const wasHub = info.topology === 'hub';
     if (wasHub) info.topology = 'mesh';
     for (const [peerId, clientWs] of room.entries()) {
@@ -335,7 +364,7 @@ export function attachSignaling(server) {
     info.hostPeerId = peerId;
     info.ownerPeerId = peerId;
     if (was === peerId) return;
-    log('HOST', `Owner ${peerId} is back in room "${roomId}": host again (stand-in ${was ?? '(none)'})`);
+    log('HOST', `Owner ${whoIn(peerId, roomId)} is back in room "${roomId}": host again (stand-in ${whoIn(was, roomId)})`);
     for (const [otherId, clientWs] of room.entries()) {
       if (otherId !== peerId) safeSend(clientWs, { type: 'host', hostPeerId: peerId, reason: 'host-returned' });
     }
@@ -428,6 +457,39 @@ export function attachSignaling(server) {
   }
 
   /**
+   * ADR 0024 §3, for `joined` / `room-resumed`: the relay keys of everyone else in the room who sent one
+   * (`peerKeys`), and who is in the room without a connection to open (`members`: a hub guest's other
+   * guests). Each only when it has something, so a room of old apps sees the same messages as before.
+   * @param {{ peerId: string, ws: import('./types/protocol.d.ts').SignalingSocket }[]} others
+   * @param {string[]} peers who the newcomer connects to
+   */
+  function memberFields(others, peers) {
+    const keyed = others.filter((p) => p.ws.relayKey).map((p) => [p.peerId, p.ws.relayKey]);
+    const direct = new Set(peers);
+    const members = others.map((p) => p.peerId).filter((id) => !direct.has(id));
+    return {
+      // (fromEntries: own properties, whatever the ids)
+      ...(keyed.length ? { peerKeys: Object.fromEntries(keyed) } : {}),
+      ...(members.length ? { members } : {})
+    };
+  }
+
+  /**
+   * Tells `to` about the newcomer `ws`: `peer-joined` when `to` connects to it, else `member-joined`
+   * (ADR 0024 §3: a hub guest learns about the room's other guests). Both carry its relay key, if any.
+   * @param {import('./types/protocol.d.ts').SignalingSocket} to
+   * @param {import('./types/protocol.d.ts').SignalingSocket} ws
+   * @param {boolean} connects
+   */
+  function announce(to, ws, connects) {
+    safeSend(to, {
+      type: connects ? 'peer-joined' : 'member-joined',
+      peerId: ws.peerId,
+      ...(ws.relayKey ? { relayKey: ws.relayKey } : {})
+    });
+  }
+
+  /**
    * @param {import('./types/protocol.d.ts').SignalingSocket} ws
    */
   function leaveRoom(ws) {
@@ -443,7 +505,14 @@ export function attachSignaling(server) {
     }
     if (room) {
       room.delete(peerId);
-      log('INFO', `Peer ${peerId} left room "${roomId}" (${room.size} remaining)`);
+      const info = roomInfo.get(roomId);
+      if (info && ws.displayName) {
+        const gone = (info.goneNames ||= new Map());
+        gone.delete(peerId);
+        gone.set(peerId, ws.displayName);
+        if (gone.size > MAX_GONE_NAMES) gone.delete(gone.keys().next().value);
+      }
+      log('INFO', `Peer ${who(ws)} left room "${roomId}" (${room.size} remaining)`);
 
       // Notify other peers in the room
       for (const [, clientWs] of room.entries()) {
@@ -488,11 +557,12 @@ export function attachSignaling(server) {
   function awakenCircle(ws, roomId, peerId, data) {
     if (ws.roomId) leaveRoom(ws);
     ws.peerId = peerId;
+    ws.relayKey = relayKeyOf(data.relayKey);
     const topology = data.topology === 'hub' ? 'hub' : 'mesh';
     const customLimit = data.maxUsers && Number(data.maxUsers) >= 2 ? Math.floor(Number(data.maxUsers)) : undefined;
     openRoom(roomId, newEpoch(), peerId, 0, topology, customLimit).set(peerId, ws);
     ws.roomId = roomId;
-    log('CREATE', `Peer ${peerId} awakened circle "${roomId}"`);
+    log('CREATE', `Peer ${who(ws)} awakened circle "${roomId}"`);
     safeSend(ws, {
       type: 'room-created',
       roomId,
@@ -502,7 +572,8 @@ export function attachSignaling(server) {
       topology,
       maxUsers: roomInfo.get(roomId)?.maxUsers ?? (topology === 'hub' ? 32 : MAX_ROOM_USERS),
       ...circleProof(roomId),
-      ...tokensFor(roomId, peerId, true)
+      ...tokensFor(roomId, peerId, true),
+      ...netInfo()
     });
   }
 
@@ -518,7 +589,7 @@ export function attachSignaling(server) {
     freeOwnerSeat(roomId, peerId, data.seatToken);
     // The PIN lets you in, not into someone else's seat (the host's, or one in use)
     if (!maySit(roomId, room, peerId, ws, data.seatToken)) {
-      log('WARN', `Refused peer id ${peerId} in circle "${roomId}": in use, no seat token`);
+      log('WARN', `Refused peer id ${peerLabel(peerId, ws.displayName)} in circle "${roomId}": in use, no seat token`);
       safeSend(ws, { type: 'error', code: 'seat-taken', roomId, message: 'That seat is in use' });
       return;
     }
@@ -529,6 +600,7 @@ export function attachSignaling(server) {
     }
     if (ws.roomId && ws.roomId !== roomId) leaveRoom(ws);
     ws.peerId = peerId;
+    ws.relayKey = relayKeyOf(data.relayKey);
     const previous = room.get(peerId);
     if (previous && previous !== ws) previous.roomId = null;
     room.set(peerId, ws);
@@ -541,21 +613,23 @@ export function attachSignaling(server) {
     const topology = info.topology || 'mesh';
     const hostPeerId = hostOf(roomId);
     const isHost = hostPeerId === peerId;
-    log('JOIN', `Peer ${peerId} joined circle "${roomId}" (${room.size} people)`);
+    log('JOIN', `Peer ${who(ws)} joined circle "${roomId}" (${room.size} people)`);
+    const peers = topology === 'hub' && !isHost ? (hostPeerId ? [hostPeerId] : []) : otherPeers.map((p) => p.peerId);
     safeSend(ws, {
       type: 'joined',
       roomId,
       peerId,
-      peers: topology === 'hub' && !isHost ? (hostPeerId ? [hostPeerId] : []) : otherPeers.map((p) => p.peerId),
+      peers,
       hostPeerId,
       topology,
       maxUsers: limit,
+      ...memberFields(otherPeers, peers),
       ...circleProof(roomId),
-      ...tokensFor(roomId, peerId, isHost && ownSeat)
+      ...tokensFor(roomId, peerId, isHost && ownSeat),
+      ...netInfo()
     });
     for (const peer of otherPeers) {
-      if (topology === 'hub' && !isHost && peer.peerId !== hostPeerId) continue;
-      safeSend(peer.ws, { type: 'peer-joined', peerId });
+      announce(peer.ws, ws, !(topology === 'hub' && !isHost && peer.peerId !== hostPeerId));
     }
   }
 
@@ -626,6 +700,11 @@ export function attachSignaling(server) {
       }
 
       const { type } = data;
+      // Optional display name (for the log only; peers learn names peer-to-peer). Untrusted: cleaned.
+      if (type === 'create-room' || type === 'join') {
+        const name = cleanPeerName(data.name);
+        if (name) ws.displayName = name;
+      }
 
       switch (type) {
         case 'create-room': {
@@ -737,6 +816,7 @@ export function attachSignaling(server) {
               touchCircle(resumeRoomId);
             }
             ws.peerId = peerId;
+            ws.relayKey = relayKeyOf(data.relayKey);
             const previous = room.get(peerId);
             if (previous && previous !== ws) previous.roomId = null; // its close won't remove us
             room.set(peerId, ws);
@@ -749,7 +829,7 @@ export function attachSignaling(server) {
             }
 
             const otherPeers = getOtherPeers(resumeRoomId, peerId);
-            log('RESUME', `Peer ${peerId} resumed room "${resumeRoomId}" (Total: ${room.size})`);
+            log('RESUME', `Peer ${who(ws)} resumed room "${resumeRoomId}" (Total: ${room.size})`);
             const topology = currentInfo?.topology || 'mesh';
             safeSend(ws, {
               type: 'room-resumed',
@@ -759,15 +839,17 @@ export function attachSignaling(server) {
               hostPeerId: peerId,
               topology,
               maxUsers: currentInfo?.maxUsers || limit,
+              ...memberFields(otherPeers, otherPeers.map((p) => p.peerId)),
               ...circleProof(resumeRoomId),
-              ...tokensFor(resumeRoomId, peerId, true)
+              ...tokensFor(resumeRoomId, peerId, true),
+              ...netInfo()
             });
             for (const peer of otherPeers) {
               // `host-returned`: the owner took the room back from a stand-in
               safeSend(peer.ws, wasHost && wasHost !== peerId
                 ? { type: 'host', hostPeerId: peerId, reason: 'host-returned' }
                 : { type: 'host', hostPeerId: peerId });
-              safeSend(peer.ws, { type: 'peer-joined', peerId });
+              announce(peer.ws, ws, true);
             }
             break;
           }
@@ -800,6 +882,7 @@ export function attachSignaling(server) {
             leaveRoom(ws);
           }
           if (isValidPeerId(data.peerId)) ws.peerId = data.peerId;
+          ws.relayKey = relayKeyOf(data.relayKey);
 
           const topology = data.topology === 'hub' ? 'hub' : 'mesh';
           const customLimit = data.maxUsers && Number(data.maxUsers) >= 2 ? Math.floor(Number(data.maxUsers)) : undefined;
@@ -819,7 +902,7 @@ export function attachSignaling(server) {
             saveReservedCircles();
           }
 
-          log('CREATE', `Peer ${ws.peerId} created room "${generatedRoomId}" (topology: ${topology}, limit: ${maxUsers}${data.isCircle ? ', circle' : ''})`);
+          log('CREATE', `Peer ${who(ws)} created room "${generatedRoomId}" (topology: ${topology}, limit: ${maxUsers}${data.isCircle ? ', circle' : ''})`);
 
           safeSend(ws, {
             type: 'room-created',
@@ -830,7 +913,8 @@ export function attachSignaling(server) {
             topology,
             maxUsers,
             ...circleProof(generatedRoomId),
-            ...tokensFor(generatedRoomId, ws.peerId, true)
+            ...tokensFor(generatedRoomId, ws.peerId, true),
+            ...netInfo()
           });
           break;
         }
@@ -875,7 +959,7 @@ export function attachSignaling(server) {
           const nowJoin = Date.now();
           ws.failedJoins = (ws.failedJoins || []).filter((t) => nowJoin - t < RATE_LIMIT.failedJoinWindowMs);
           if (ws.failedJoins.length >= RATE_LIMIT.maxFailedJoins) {
-            log('WARN', `Rate limited peer ${ws.peerId} (${ws.ip}): exceeded failed join attempts`);
+            log('WARN', `Rate limited peer ${who(ws)} (${ws.ip}): exceeded failed join attempts`);
             safeSend(ws, {
               type: 'error',
               code: 'rate-limited',
@@ -890,7 +974,7 @@ export function attachSignaling(server) {
             const epoch = seats.checkSeat(data.seatToken, roomId, peerId);
             if (epoch) {
               openRoom(roomId, epoch, null);
-              log('INFO', `Room "${roomId}" restored by rejoining peer ${peerId}`);
+              log('INFO', `Room "${roomId}" restored by rejoining peer ${peerLabel(peerId, ws.displayName)}`);
             }
           }
 
@@ -925,7 +1009,7 @@ export function attachSignaling(server) {
               roomId,
               message: `Room "${roomId}" not found. Please verify the 5-digit code or create a room.`
             });
-            log('WARN', `Peer ${peerId} tried to join non-existent room "${roomId}"`);
+            log('WARN', `Peer ${peerLabel(peerId, ws.displayName)} tried to join non-existent room "${roomId}"`);
             return;
           }
 
@@ -943,7 +1027,7 @@ export function attachSignaling(server) {
 
           // Prevent unauthenticated claim of the host's seat (H-03)
           if (isHostSeat && !hasValidSeatToken) {
-            log('WARN', `Refused unauthenticated attempt to claim host seat ${peerId} in room "${roomId}"`);
+            log('WARN', `Refused unauthenticated attempt to claim host seat ${whoIn(peerId, roomId)} in room "${roomId}"`);
             safeSend(ws, { type: 'error', code: 'seat-taken', message: 'That seat is in use' });
             if (room.size === 0) {
               rooms.delete(roomId);
@@ -954,7 +1038,7 @@ export function attachSignaling(server) {
 
           if (reservedCircles.has(roomId)) freeOwnerSeat(roomId, peerId, data.seatToken);
           if (!maySit(roomId, room, peerId, ws, data.seatToken)) {
-            log('WARN', `Refused peer id ${peerId} in room "${roomId}": in use, no seat token`);
+            log('WARN', `Refused peer id ${peerLabel(peerId, ws.displayName)} in room "${roomId}": in use, no seat token`);
             safeSend(ws, { type: 'error', code: 'seat-taken', message: 'That seat is in use' });
             if (room.size === 0) {
               rooms.delete(roomId);
@@ -978,6 +1062,7 @@ export function attachSignaling(server) {
             leaveRoom(ws);
           }
           ws.peerId = peerId;
+          ws.relayKey = relayKeyOf(data.relayKey);
 
           const previous = room.get(ws.peerId);
           if (previous && previous !== ws) previous.roomId = null; // stale socket: its close won't remove us
@@ -1000,7 +1085,7 @@ export function attachSignaling(server) {
             ? (isHost ? otherPeers.map((p) => p.peerId) : (hostPeerId ? [hostPeerId] : []))
             : otherPeers.map((p) => p.peerId);
 
-          log('JOIN', `Peer ${ws.peerId} joined room "${roomId}" (Total: ${room.size}, topology: ${currentTopology})`);
+          log('JOIN', `Peer ${who(ws)} joined room "${roomId}" (Total: ${room.size}, topology: ${currentTopology})`);
 
           // Acknowledge join to the sender with existing peer IDs
           safeSend(ws, {
@@ -1011,20 +1096,16 @@ export function attachSignaling(server) {
             hostPeerId,
             topology: currentTopology,
             maxUsers: info?.maxUsers || roomLimit,
+            ...memberFields(otherPeers, peerIdsInRoom),
             ...circleProof(roomId),
-            ...tokensFor(roomId, ws.peerId, isHost && hasValidSeatToken)
+            ...tokensFor(roomId, ws.peerId, isHost && hasValidSeatToken),
+            ...netInfo()
           });
 
-          // Notify other peers about the newcomer
+          // Notify other peers about the newcomer. In a hub, non-hosts do not connect directly to
+          // other non-hosts: they are told it is in the room (`member-joined`, ADR 0024 §3).
           for (const peer of otherPeers) {
-            // In Hub topology, non-hosts do not connect directly to other non-hosts
-            if (currentTopology === 'hub' && !isHost && peer.peerId !== hostPeerId) {
-              continue;
-            }
-            safeSend(peer.ws, {
-              type: 'peer-joined',
-              peerId: ws.peerId
-            });
+            announce(peer.ws, ws, !(currentTopology === 'hub' && !isHost && peer.peerId !== hostPeerId));
           }
           break;
         }
@@ -1052,10 +1133,10 @@ export function attachSignaling(server) {
           if (info.ownerPeerId === ws.peerId || !info.ownerPeerId) {
             info.hostGen = (info.hostGen || 0) + 1;
             info.ownerPeerId = targetId;
-            log('HOST', `Peer ${ws.peerId} made ${targetId} the host of room "${roomId}" (generation ${info.hostGen})`);
+            log('HOST', `Peer ${who(ws)} made ${who(target)} the host of room "${roomId}" (generation ${info.hostGen})`);
             safeSend(target, { type: 'host-token', roomId, hostToken: seats.hostToken(roomId, info.epoch, info.hostGen) });
           } else {
-            log('HOST', `Stand-in ${ws.peerId} passed the host of room "${roomId}" to ${targetId} (owner ${info.ownerPeerId})`);
+            log('HOST', `Stand-in ${who(ws)} passed the host of room "${roomId}" to ${who(target)} (owner ${whoIn(info.ownerPeerId, roomId)})`);
           }
           for (const [, clientWs] of room.entries()) {
             safeSend(clientWs, { type: 'host', hostPeerId: targetId, from: ws.peerId });
@@ -1074,7 +1155,7 @@ export function attachSignaling(server) {
           const rawLimit = Number(data.maxUsers);
           const nextLimit = rawLimit && rawLimit >= 2 ? Math.floor(rawLimit) : (info.topology === 'hub' ? 32 : MAX_ROOM_USERS);
           info.maxUsers = nextLimit;
-          log('ROOM-SIZE', `Host ${ws.peerId} set room "${roomId}" capacity to ${nextLimit}`);
+          log('ROOM-SIZE', `Host ${who(ws)} set room "${roomId}" capacity to ${nextLimit}`);
           for (const [, clientWs] of room.entries()) {
             safeSend(clientWs, {
               type: 'room-size-changed',
@@ -1096,7 +1177,7 @@ export function attachSignaling(server) {
           const nextTopology = data.topology === 'hub' ? 'hub' : 'mesh';
           if (info.topology === nextTopology) return;
           info.topology = nextTopology;
-          log('TOPOLOGY', `Host ${ws.peerId} set room "${roomId}" topology to ${nextTopology}`);
+          log('TOPOLOGY', `Host ${who(ws)} set room "${roomId}" topology to ${nextTopology}`);
           for (const [, clientWs] of room.entries()) {
             safeSend(clientWs, {
               type: 'topology-changed',
@@ -1180,7 +1261,7 @@ export function attachSignaling(server) {
             const targetWs = room.get(targetId);
             if (targetWs && targetWs.readyState === WebSocket.OPEN) {
               safeSend(targetWs, outgoingPayload);
-              log('SIGNAL', `${normalizedType.toUpperCase()} from ${ws.peerId} -> ${targetId}`);
+              log('SIGNAL', `${normalizedType.toUpperCase()} from ${who(ws)} -> ${who(targetWs)}`);
             } else {
               safeSend(ws, { type: 'error', message: `Target peer ${shortType(targetId)} not found in room` });
             }
@@ -1191,13 +1272,13 @@ export function attachSignaling(server) {
           const otherPeers = getOtherPeers(currentRoomId, ws.peerId);
           if (otherPeers.length === 1) {
             safeSend(otherPeers[0].ws, outgoingPayload);
-            log('SIGNAL', `${normalizedType.toUpperCase()} from ${ws.peerId} -> ${otherPeers[0].peerId} (auto-relay)`);
+            log('SIGNAL', `${normalizedType.toUpperCase()} from ${who(ws)} -> ${who(otherPeers[0].ws)} (auto-relay)`);
           } else if (otherPeers.length === 0) {
-            log('WARN', `Peer ${ws.peerId} sent ${normalizedType} but room is empty`);
+            log('WARN', `Peer ${who(ws)} sent ${normalizedType} but room is empty`);
           } else {
             // In a multi-peer room (3+ participants), P2P signals must be explicitly targeted
             safeSend(ws, { type: 'error', message: 'targetId required in multi-peer rooms' });
-            log('WARN', `Rejected ${normalizedType.toUpperCase()} from ${ws.peerId}: targetId required in multi-peer rooms`);
+            log('WARN', `Rejected ${normalizedType.toUpperCase()} from ${who(ws)}: targetId required in multi-peer rooms`);
           }
           break;
         }
@@ -1205,6 +1286,15 @@ export function attachSignaling(server) {
         case 'leave': {
           leaveRoom(ws);
           safeSend(ws, { type: 'left' });
+          break;
+        }
+
+        case 'ice-report': {
+          // How one peer-to-peer connection went, categories only (ADR 0023 Step 0, iceReport.js)
+          ws.iceReports = (ws.iceReports || 0) + 1;
+          if (ws.iceReports > MAX_REPORTS_PER_SOCKET) return;
+          const report = validateIceReport(data);
+          if (report) iceStats.add(report);
           break;
         }
 
@@ -1220,12 +1310,12 @@ export function attachSignaling(server) {
     });
 
     ws.on('close', () => {
-      log('DISCONN', `Client disconnected: ${ws.peerId}`);
+      log('DISCONN', `Client disconnected: ${who(ws)}`);
       leaveRoom(ws);
     });
 
     ws.on('error', (err) => {
-      log('ERROR', `Socket error for ${ws.peerId}: ${err.message}`);
+      log('ERROR', `Socket error for ${who(ws)}: ${err.message}`);
       leaveRoom(ws);
     });
   });
@@ -1237,7 +1327,7 @@ export function attachSignaling(server) {
       /** @type {import('./types/protocol.d.ts').SignalingSocket} */
       const ws = /** @type {any} */ (rawWs);
       if (!ws.isAlive) {
-        log('WARN', `Terminating inactive peer: ${ws.peerId}`);
+        log('WARN', `Terminating inactive peer: ${who(ws)}`);
         leaveRoom(ws);
         return ws.terminate();
       }
@@ -1246,8 +1336,13 @@ export function attachSignaling(server) {
     });
   }, 30000);
 
+  // The connection-report totals, once an hour when there are new ones
+  const iceSummaryInterval = setInterval(() => iceStats.logSummary(), 60 * 60 * 1000);
+  iceSummaryInterval.unref?.();
+
   wss.on('close', () => {
     clearInterval(heartbeatInterval);
+    clearInterval(iceSummaryInterval);
   });
 
   return wss;

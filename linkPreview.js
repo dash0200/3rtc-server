@@ -191,16 +191,49 @@ function cleanImage(raw, base) {
   }
 }
 
+/** A longer tag isn't one we need. */
+const MAX_TAG = 8 * 1024;
+
+/**
+ * The page's `<meta …>` tags. Each character is looked at a fixed number of times: a regex that looks
+ * for the `>` again from every `<meta` takes 18 s on a page of unclosed ones, and stops every room
+ * on this server meanwhile (SEC-S1).
+ */
+function* metaTags(head) {
+  const start = /<meta\b/gi;
+  while (start.exec(head)) {
+    const end = head.indexOf('>', start.lastIndex);
+    if (end < 0) return;
+    const at = start.lastIndex - '<meta'.length;
+    if (end - at <= MAX_TAG) yield head.slice(at, end + 1);
+    start.lastIndex = end + 1;
+  }
+}
+
+/** The text of the page's first whole `<title>` (in linear time, as above). */
+function titleOf(head) {
+  const start = /<title\b/gi;
+  while (start.exec(head)) {
+    const open = head.indexOf('>', start.lastIndex);
+    if (open < 0) return '';
+    const close = head.indexOf('<', open + 1);
+    if (close < 0) return '';
+    if (/^<\/title>/i.test(head.slice(close, close + 8))) return head.slice(open + 1, close).slice(0, MAX_TAG);
+    start.lastIndex = close;
+  }
+  return '';
+}
+
 /** The preview from a page's HTML (pure, for tests). */
 export function parsePreview(html, pageUrl) {
   const head = html.slice(0, MAX_BYTES);
   const meta = new Map();
-  for (const tag of head.match(/<meta\b[^>]*>/gi) || []) {
+  for (const tag of metaTags(head)) {
     const key = /\b(?:property|name)\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1]?.toLowerCase();
     const content = /\bcontent\s*=\s*"([^"]*)"|\bcontent\s*=\s*'([^']*)'/i.exec(tag);
     if (key && content && !meta.has(key)) meta.set(key, content[1] ?? content[2] ?? '');
   }
-  const title = meta.get('og:title') || meta.get('twitter:title') || /<title[^>]*>([^<]*)<\/title>/i.exec(head)?.[1] || '';
+  const title = meta.get('og:title') || meta.get('twitter:title') || titleOf(head);
   const preview = {
     url: pageUrl.toString(),
     title: clean(title, 200),

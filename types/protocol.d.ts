@@ -94,6 +94,18 @@ export interface SetRoomSizeMessage extends SignalingMessageBase {
   maxUsers: number;
 }
 
+/** The host locks or unlocks the room (answered with room-lock to all) (SEC-D9) */
+export interface SetRoomLockMessage extends SignalingMessageBase {
+  type: 'set-room-lock';
+  locked: boolean;
+}
+
+/** The host removes someone (they get `removed`, the others `peer-left` with `removedBy`) (SEC-D9) */
+export interface RemovePeerMessage extends SignalingMessageBase {
+  type: 'remove-peer';
+  targetPeerId: string;
+}
+
 export interface RoomSizeChangedMessage extends SignalingMessageBase {
   type: 'room-size-changed';
   maxUsers: number;
@@ -139,6 +151,12 @@ export interface RoomInfo {
   maxUsers?: number;
   /** Display names of peers that left (newest last, at most 64), so the log can still name them */
   goneNames?: Map<string, string>;
+  /** When each peer's connection dropped (newest last, at most 64): their seats are kept for a while */
+  dropped?: Map<string, number>;
+  /** The host locked the room: only seats coming back (their own seat token) get in (SEC-D9) */
+  locked?: boolean;
+  /** Peer ids the host removed from this room instance: refused even with their seat token (SEC-D9) */
+  removed?: Set<string>;
 }
 
 export interface TokensResult {
